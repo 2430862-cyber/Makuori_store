@@ -4,6 +4,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from sqlalchemy import text
 from jose import JWTError, jwt
 
 import models
@@ -16,15 +17,46 @@ from auth import (
     ALGORITHM
 )
 
-# Create database tables
+
+# =========================
+# DATABASE INITIALIZATION
+# =========================
+
+# Create tables that do not already exist
 models.Base.metadata.create_all(bind=engine)
 
-# Create FastAPI application
+# Add is_active column to an existing users table
+# This prevents errors with databases created before this feature
+with engine.begin() as connection:
+    user_columns = [
+        row[1]
+        for row in connection.execute(
+            text("PRAGMA table_info(users)")
+        )
+    ]
+
+    if "is_active" not in user_columns:
+        connection.execute(
+            text(
+                "ALTER TABLE users ADD COLUMN "
+                "is_active BOOLEAN NOT NULL DEFAULT 1"
+            )
+        )
+
+
+# =========================
+# FASTAPI APPLICATION
+# =========================
+
 app = FastAPI(title="Makuori Store API")
 
 security = HTTPBearer()
 
-# CORS Configuration
+
+# =========================
+# CORS CONFIGURATION
+# =========================
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -77,12 +109,18 @@ def get_db():
 # ACTIVITY LOG HELPER
 # =========================
 
-def log_activity(db, action, actor_user_id=None, details=None):
+def log_activity(
+    db,
+    action,
+    actor_user_id=None,
+    details=None
+):
     log = models.ActivityLogModel(
         actor_user_id=actor_user_id,
         action=action,
         details=details
     )
+
     db.add(log)
     db.commit()
 
@@ -122,6 +160,7 @@ def get_current_user(
         if user is None:
             raise credentials_exception
 
+        # Reject banned users
         if not user.is_active:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -230,6 +269,7 @@ def login_user(
             detail="Invalid email or password"
         )
 
+    # Reject banned users from logging in
     if not existing_user.is_active:
         raise HTTPException(
             status_code=403,
@@ -263,7 +303,7 @@ def login_user(
 
 
 # =========================
-# ADMIN: VIEW USERS
+# ADMIN: VIEW ALL USERS
 # =========================
 
 @app.get("/admin/users")
@@ -286,7 +326,7 @@ def get_all_users(
 
 
 # =========================
-# ADMIN: BAN / UNBAN USER
+# ADMIN: BAN USER
 # =========================
 
 @app.put("/admin/users/{user_id}/ban")
@@ -318,6 +358,7 @@ def ban_user(
         )
 
     user.is_active = False
+    db.commit()
 
     log_activity(
         db,
@@ -326,10 +367,12 @@ def ban_user(
         f"Admin banned user ID {user.id}"
     )
 
-    db.commit()
-
     return {"message": "User banned successfully"}
 
+
+# =========================
+# ADMIN: UNBAN USER
+# =========================
 
 @app.put("/admin/users/{user_id}/unban")
 def unban_user(
@@ -354,6 +397,7 @@ def unban_user(
         )
 
     user.is_active = True
+    db.commit()
 
     log_activity(
         db,
@@ -362,13 +406,11 @@ def unban_user(
         f"Admin unbanned user ID {user.id}"
     )
 
-    db.commit()
-
     return {"message": "User unbanned successfully"}
 
 
 # =========================
-# ADMIN: VIEW ACTIVITY LOG
+# ADMIN: VIEW ACTIVITY LOGS
 # =========================
 
 @app.get("/admin/activity-logs")
