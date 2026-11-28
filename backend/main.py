@@ -22,7 +22,6 @@ models.Base.metadata.create_all(bind=engine)
 # Create FastAPI application
 app = FastAPI(title="Makuori Store API")
 
-# HTTP Bearer authentication
 security = HTTPBearer()
 
 # CORS Configuration
@@ -75,6 +74,20 @@ def get_db():
 
 
 # =========================
+# ACTIVITY LOG HELPER
+# =========================
+
+def log_activity(db, action, actor_user_id=None, details=None):
+    log = models.ActivityLogModel(
+        actor_user_id=actor_user_id,
+        action=action,
+        details=details
+    )
+    db.add(log)
+    db.commit()
+
+
+# =========================
 # AUTHENTICATION
 # =========================
 
@@ -108,6 +121,12 @@ def get_current_user(
 
         if user is None:
             raise credentials_exception
+
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your account has been banned"
+            )
 
         return user
 
@@ -165,12 +184,20 @@ def register_user(
         name=user.name,
         email=user.email,
         hashed_password=hashed_password,
-        role="customer"
+        role="customer",
+        is_active=True
     )
 
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
+
+    log_activity(
+        db,
+        "USER_REGISTERED",
+        new_user.id,
+        "New customer registered"
+    )
 
     return {
         "message": "User registered successfully",
@@ -203,11 +230,24 @@ def login_user(
             detail="Invalid email or password"
         )
 
+    if not existing_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Your account has been banned"
+        )
+
     access_token = create_access_token(
         data={
             "sub": str(existing_user.id),
             "role": existing_user.role
         }
+    )
+
+    log_activity(
+        db,
+        "USER_LOGIN",
+        existing_user.id,
+        "User logged in"
     )
 
     return {
@@ -220,6 +260,136 @@ def login_user(
             "role": existing_user.role
         }
     }
+
+
+# =========================
+# ADMIN: VIEW USERS
+# =========================
+
+@app.get("/admin/users")
+def get_all_users(
+    db: Session = Depends(get_db),
+    current_admin: models.UserModel = Depends(require_admin)
+):
+    users = db.query(models.UserModel).all()
+
+    return [
+        {
+            "id": user.id,
+            "name": user.name,
+            "email": user.email,
+            "role": user.role,
+            "is_active": user.is_active
+        }
+        for user in users
+    ]
+
+
+# =========================
+# ADMIN: BAN / UNBAN USER
+# =========================
+
+@app.put("/admin/users/{user_id}/ban")
+def ban_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_admin: models.UserModel = Depends(require_admin)
+):
+    user = db.query(models.UserModel).filter(
+        models.UserModel.id == user_id
+    ).first()
+
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
+
+    if user.id == current_admin.id:
+        raise HTTPException(
+            status_code=400,
+            detail="You cannot ban your own account"
+        )
+
+    if user.role == "admin":
+        raise HTTPException(
+            status_code=400,
+            detail="Admin accounts cannot be banned through this endpoint"
+        )
+
+    user.is_active = False
+
+    log_activity(
+        db,
+        "USER_BANNED",
+        current_admin.id,
+        f"Admin banned user ID {user.id}"
+    )
+
+    db.commit()
+
+    return {"message": "User banned successfully"}
+
+
+@app.put("/admin/users/{user_id}/unban")
+def unban_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_admin: models.UserModel = Depends(require_admin)
+):
+    user = db.query(models.UserModel).filter(
+        models.UserModel.id == user_id
+    ).first()
+
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
+
+    if user.role == "admin":
+        raise HTTPException(
+            status_code=400,
+            detail="Admin accounts cannot be unbanned through this endpoint"
+        )
+
+    user.is_active = True
+
+    log_activity(
+        db,
+        "USER_UNBANNED",
+        current_admin.id,
+        f"Admin unbanned user ID {user.id}"
+    )
+
+    db.commit()
+
+    return {"message": "User unbanned successfully"}
+
+
+# =========================
+# ADMIN: VIEW ACTIVITY LOG
+# =========================
+
+@app.get("/admin/activity-logs")
+def get_activity_logs(
+    db: Session = Depends(get_db),
+    current_admin: models.UserModel = Depends(require_admin)
+):
+    logs = db.query(models.ActivityLogModel).order_by(
+        models.ActivityLogModel.created_at.desc()
+    ).all()
+
+    return [
+        {
+            "id": log.id,
+            "actor_user_id": log.actor_user_id,
+            "action": log.action,
+            "details": log.details,
+            "created_at": log.created_at
+        }
+        for log in logs
+    ]
 
 
 # =========================
@@ -238,6 +408,13 @@ def create_product(
     db.add(new_product)
     db.commit()
     db.refresh(new_product)
+
+    log_activity(
+        db,
+        "PRODUCT_CREATED",
+        current_user.id,
+        f"Created product ID {new_product.id}"
+    )
 
     return new_product
 
@@ -292,6 +469,13 @@ def update_product(
     db.commit()
     db.refresh(product)
 
+    log_activity(
+        db,
+        "PRODUCT_UPDATED",
+        current_user.id,
+        f"Updated product ID {product.id}"
+    )
+
     return product
 
 
@@ -314,5 +498,12 @@ def delete_product(
 
     db.delete(product)
     db.commit()
+
+    log_activity(
+        db,
+        "PRODUCT_DELETED",
+        current_user.id,
+        f"Deleted product ID {product_id}"
+    )
 
     return {"message": "Product deleted successfully"}
